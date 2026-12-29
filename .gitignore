@@ -1,0 +1,10 @@
+out/
+*.obj
+*.exe
+*.dll
+*.lib
+*.exp
+*.pdb
+*.log
+.vs/
+publish.ps1
