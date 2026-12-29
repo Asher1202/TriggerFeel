@@ -1,4 +1,4 @@
-# TriggerFeel
+<img width="1112" height="720" alt="image" src="https://github.com/user-attachments/assets/00f775bc-9846-464d-9ca8-0f82ba54a3b7" /># TriggerFeel
 
 **Speed-aware adaptive triggers, road rumble and speed-sensitive steering for GTA VI driving on Larp More Better (LMB). Built and tested with the Flydigi Apex 5 through ApexSenseBridge (DualSense mode).**
 
@@ -52,6 +52,8 @@ Run `build.cmd`. It runs the offline tests, then builds `out\TriggerFeel.dll`.
 | `steer_anti_dz` | 0 | 5–10 only if small stick moves do nothing |
 
 Log: `%LOCALAPPDATA%\TriggerFeel\triggerfeel.log`. Attach it when reporting a problem.
+Apex 5 users: in ApexSenseBridge, turn on Force continuous activation so the game sees the Apex 5 as a DualSense and can send trigger effects to it. 
+<img width="1112" height="720" alt="image" src="https://github.com/user-attachments/assets/00c04add-e9ee-4513-8aff-7e72699c9803" />
 
 ## Notes
 
