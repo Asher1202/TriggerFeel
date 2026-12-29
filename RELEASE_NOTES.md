@@ -1,9 +1,10 @@
-## TriggerFeel 0.6
+## TriggerFeel v0.8: engine rumble by vehicle type
 
-- Speed-aware L2 brake and R2 throttle feel / Cò L2, R2 thay đổi theo tốc độ
-- Reversing: R2 becomes a heavier brake / Lùi xe: R2 thành phanh nặng dần
-- Road rumble on the throttle trigger / Cò ga rung theo mặt đường
-- Steering curve + speed-sensitive lock / Đường cong lái + giảm góc lái theo tốc độ
+- Engine rumble tuned per vehicle kind: muscle, classic, sport, super, SUV, diesel, bike, V-twin, electric.
+- Car detected from VISE files: `triggerfeel_bridge.json` (new Luau bridge in `scripts\`) or GTA VI Rich Presence's `discord_rpc.json`.
+- New INI keys: `engine_profile` (auto or a fixed kind) and `vise_data`. A 0.7 INI keeps working.
+- `build.cmd` runs the probe, engine and profile tests before building.
 
-Settings / Cài đặt: `%LOCALAPPDATA%\TriggerFeel\TriggerFeel.ini`
-Tested / Đã test: Apex 5 + ApexSenseBridge + LMB 0.9.1
+Install: replace `TriggerFeel.dll` from 0.7 with this one. Optional: copy `triggerfeel_bridge.luau` into your VISE `scripts` folder.
+
+Known limits: RPM is still estimated; vehicle classes assume GTA V numbering; per-kind feel is a first tuning pass; the Luau bridge is experimental.

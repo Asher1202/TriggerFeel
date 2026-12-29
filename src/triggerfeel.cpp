@@ -1,4 +1,7 @@
-// TriggerFeel 0.6: L2 gets heavier and starts earlier the faster the car goes, and the R2 bump gets clearer.
+// TriggerFeel 0.8: L2 gets heavier and starts earlier the faster the car goes, and the R2 bump gets clearer.
+// 0.7: the body motors rumble with the engine (an estimated rpm, engine_feel.h), with a kick at each upshift.
+// 0.8: the rumble feels like the car's kind of engine (vehicle_profile.h); the car comes from VISE's files,
+//      scripts\.data\triggerfeel_bridge.json (scripts\triggerfeel_bridge.luau) or discord_rpc.json (GTA VI Rich Presence).
 // Only while driving; in every other state the game's own trigger effect goes through untouched
 // (feel_policy.h). USB only: a Bluetooth report passes unchanged.
 //
@@ -13,11 +16,14 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include "probe_core.h"
 #include "game_reader.h"
 #include "feel_policy.h"
+#include "engine_feel.h"
+#include "vehicle_profile.h"
 
 namespace {
 
@@ -43,6 +49,8 @@ std::atomic<float> reverseMph{0.f};
 std::atomic<bool> reversing{false};
 std::atomic<int> roadLevel{0};                   // 0..4 (feel_policy.h RoadSense)
 std::atomic<unsigned> reads{0}, writes{0};
+// 0.7 engine rumble, from the log thread: right | left << 8 (0 when not driving or engine=0).
+std::atomic<unsigned> engineRumbleNow{0};
 
 struct Event { ULONGLONG at; int trigger; unsigned char effect[11]; float speed; unsigned l2, r2; };
 constexpr unsigned EVENTS = 512;
@@ -50,12 +58,16 @@ Event events[EVENTS];
 unsigned eventHead = 0, eventTail = 0;
 unsigned char gameEffect[2][11]{};               // the game's last effect per trigger: 0 R2, 1 L2
 bool gameEffectKnown[2]{};
+unsigned char gameMotor[2]{};                    // the game's own rumble: right (light), left (heavy). Under lock.
 SRWLOCK lock = SRWLOCK_INIT;
 
 // ---- writing ----
 // What the pad has on each trigger now, as far as anyone wrote it: 0 R2, 1 L2. Under writeLock.
 tf::Effect applied[2];
 bool appliedKnown[2]{};
+tf::Rumble appliedRumble;                         // the body motors, as last written (by the game or us)
+bool appliedRumbleKnown = false;
+ULONGLONG lastRumbleWrite = 0;
 SRWLOCK writeLock = SRWLOCK_INIT;
 ULONGLONG nextOwnWrite = 0;
 unsigned ownWriteFailures = 0;
@@ -76,6 +88,15 @@ tf::Effect wanted(int trigger, const tf::Effect& game) noexcept {
     }
     if (trigger == 0) return tf::gasWithRoad(tf::throttleFeel(game, gasMph.load(), s), game, road, pullR2.load(), s);
     return tf::brakeFeel(game, brakeMph.load(), s);
+}
+
+// The body motors: the engine, or the game's own rumble (a crash, a hit) when that is stronger.
+tf::Rumble rumbleWith(unsigned char gameRight, unsigned char gameLeft) noexcept {
+    const unsigned e = engineRumbleNow.load();
+    tf::Rumble r;
+    r.right = static_cast<unsigned char>(std::max<unsigned>(e & 0xFF, gameRight));
+    r.left = static_cast<unsigned char>(std::max<unsigned>((e >> 8) & 0xFF, gameLeft));
+    return r;
 }
 
 // Pending overlapped reads of the pad, so their bytes can be looked at when they complete.
@@ -135,7 +156,7 @@ void noteInput(unsigned char* r, DWORD n) noexcept {
     steerIn = in; steerOut = out;
 }
 
-void refresh(HANDLE h) noexcept;
+void refresh(HANDLE h, bool withRumble) noexcept;
 
 // ---- hooks ----
 BOOL WINAPI hookRead(HANDLE h, LPVOID buffer, DWORD size, LPDWORD read, LPOVERLAPPED ov) {
@@ -147,7 +168,7 @@ BOOL WINAPI hookRead(HANDLE h, LPVOID buffer, DWORD size, LPDWORD read, LPOVERLA
         if (ov) { pendingOv = ov; pendingBuffer = static_cast<unsigned char*>(buffer); pendingSize = size; }
         ReleaseSRWLockExclusive(&lock);
         if (ok && read && *read) noteInput(static_cast<unsigned char*>(buffer), *read);
-        if (size == 64 && gameWriteSize.load() == 48 && realResult && realResultEx) refresh(h);
+        if (size == 64 && gameWriteSize.load() == 48 && realResult && realResultEx) refresh(h, false);
     }
     SetLastError(error);
     return ok;
@@ -187,8 +208,12 @@ BOOL WINAPI hookWrite(HANDLE h, LPCVOID data, DWORD size, LPDWORD written, LPOVE
     const size_t at = tf::outputBlock(r, size);
     tf::Effect gameNow[2];
     bool gameKnown[2]{};
+    unsigned char gameRumble[2]{};
     if (at) {
         AcquireSRWLockExclusive(&lock);
+        // USB: flag0 0x01 = classic rumble, or flag2 (common block +38) 0x04 on newer firmware.
+        if ((r[at] & 0x01) || (size > at + 38 && (r[at + 38] & 0x04))) { gameMotor[0] = r[at + 2]; gameMotor[1] = r[at + 3]; }
+        gameRumble[0] = gameMotor[0]; gameRumble[1] = gameMotor[1];
         for (int t = 0; t < 2; ++t) {
             const unsigned char flag = t == 0 ? 0x04 : 0x08;
             const unsigned char* e = r + at + (t == 0 ? 10 : 21);
@@ -222,12 +247,28 @@ BOOL WINAPI hookWrite(HANDLE h, LPCVOID data, DWORD size, LPDWORD written, LPOVE
                 patched = true;
             }
         }
+        // The body motors: the stronger of the engine and the game's own rumble.
+        const tf::Rumble want = rumbleWith(gameRumble[0], gameRumble[1]);
+        const bool says = (r[at] & 0x01) || (r[at + 38] & 0x04);
+        const bool differs = appliedRumbleKnown ? appliedRumble != want : (want.right || want.left);
+        if ((says && (r[at + 2] != want.right || r[at + 3] != want.left)) || (!says && differs)) {
+            r[at] |= 0x03;                                  // classic rumble, instead of the haptics
+            r[at + 2] = want.right;
+            r[at + 3] = want.left;
+            if (settings().rumbleV2) r[at + 38] |= 0x04;
+            patched = true;
+        }
     }
     const BOOL ok = realWrite(h, data, size, written, ov);
     const DWORD error = GetLastError();
     if (at == 1 && (ok || error == ERROR_IO_PENDING))
         for (int t = 0; t < 2; ++t)
             if (r[at] & (t == 0 ? 0x04 : 0x08)) { std::memcpy(applied[t].b, r + at + (t == 0 ? 10 : 21), 11); appliedKnown[t] = true; }
+    if (at == 1 && (ok || error == ERROR_IO_PENDING) && (r[at] & 0x01)) {
+        appliedRumble.right = r[at + 2]; appliedRumble.left = r[at + 3];
+        appliedRumbleKnown = true;
+        lastRumbleWrite = GetTickCount64();
+    }
     if (patched) patchedWrites++;
     ReleaseSRWLockExclusive(&writeLock);
     SetLastError(error);
@@ -235,15 +276,17 @@ BOOL WINAPI hookWrite(HANDLE h, LPCVOID data, DWORD size, LPDWORD written, LPOVE
 }
 
 // Between the game's writes: when the speed moved the feel on and the game has said nothing, send a report of
-// our own. It claims only the triggers (flags 0x04/0x08), so lights, rumble and haptics are not touched.
-void refresh(HANDLE h) noexcept {
+// our own. It claims only the triggers (flags 0x04/0x08) and, from the log thread, the body motors (0x01/0x02);
+// lights and the rest are not touched. At most one every 40 ms.
+void refresh(HANDLE h, bool withRumble) noexcept {
     const ULONGLONG now = GetTickCount64();
     if (now < nextOwnWrite || !TryAcquireSRWLockExclusive(&writeLock)) return;
-    nextOwnWrite = now + 40;
     tf::Effect gameNow[2];
     bool known[2];
+    unsigned char gameRumble[2];
     AcquireSRWLockShared(&lock);
     for (int t = 0; t < 2; ++t) { known[t] = gameEffectKnown[t]; std::memcpy(gameNow[t].b, gameEffect[t], 11); }
+    gameRumble[0] = gameMotor[0]; gameRumble[1] = gameMotor[1];
     ReleaseSRWLockShared(&lock);
     unsigned char report[48]{};
     report[0] = 0x02;
@@ -255,7 +298,27 @@ void refresh(HANDLE h) noexcept {
         report[1] |= t == 0 ? 0x04 : 0x08;
         std::memcpy(report + 1 + (t == 0 ? 10 : 21), want[t].b, 11);
     }
+    // Body motors: on a change of 6 or more (smaller ones after 200 ms), at once to 0, and again every second
+    // while on.
+    tf::Rumble rumble;
+    if (withRumble) {
+        rumble = rumbleWith(gameRumble[0], gameRumble[1]);
+        const bool on = rumble.right || rumble.left;
+        bool send = false;
+        if (!appliedRumbleKnown) send = on;
+        else if (appliedRumble != rumble) {
+            const int dr = std::abs(rumble.right - appliedRumble.right), dl = std::abs(rumble.left - appliedRumble.left);
+            send = !on || dr >= 6 || dl >= 6 || now - lastRumbleWrite >= 200;
+        } else send = on && now - lastRumbleWrite >= 1000;
+        if (send) {
+            report[1] |= 0x03;
+            report[3] = rumble.right;
+            report[4] = rumble.left;
+            if (settings().rumbleV2) report[39] = 0x04;
+        }
+    }
     if (report[1]) {
+        nextOwnWrite = now + 40;
         OVERLAPPED ov{};
         ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         bool sent = false;
@@ -271,6 +334,7 @@ void refresh(HANDLE h) noexcept {
         if (sent) {
             for (int t = 0; t < 2; ++t)
                 if (report[1] & (t == 0 ? 0x04 : 0x08)) { applied[t] = want[t]; appliedKnown[t] = true; }
+            if (report[1] & 0x01) { appliedRumble = rumble; appliedRumbleKnown = true; lastRumbleWrite = now; }
             ownWrites++;
             ownWriteFailures = 0;
         } else {
@@ -362,6 +426,16 @@ void log(const std::string& text) noexcept {
     CloseHandle(f);
 }
 
+std::string narrow(const wchar_t* w, bool lower = false) {
+    std::string out;
+    for (; w && *w; ++w) {
+        char c = *w < 128 ? static_cast<char>(*w) : '?';
+        if (lower && c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        out += c;
+    }
+    return out;
+}
+
 std::string mph(float mps) {
     char b[24];
     if (mps < 0) return "not driving";
@@ -371,7 +445,7 @@ std::string mph(float mps) {
 
 wchar_t iniPath[MAX_PATH]{};
 const char* const DefaultIni =
-    "; TriggerFeel 0.6 - read again every 2 seconds while the game runs\r\n"
+    "; TriggerFeel 0.8 - read again every 2 seconds while the game runs\r\n"
     "[TriggerFeel]\r\n"
     "enabled=1       ; 0 = the game's own trigger feel only\r\n"
     "l2_max=7        ; 1-8: L2 strength at full speed\r\n"
@@ -391,7 +465,18 @@ const char* const DefaultIni =
     "steer_high=85   ; % of full lock left at steer_full_mph (100 = same at every speed)\r\n"
     "steer_low_mph=30\r\n"
     "steer_full_mph=100\r\n"
-    "steer_anti_dz=0 ; 0-30 %: start past the game's own deadzone (only if small moves do nothing)\r\n";
+    "steer_anti_dz=0 ; 0-30 %: start past the game's own deadzone (only if small moves do nothing)\r\n"
+    "engine=3        ; 0-5: engine rumble in the controller body; 0 = off (the game's own rumble only)\r\n"
+    "engine_idle=12  ; 0-40 %: hum at idle; 0 = quiet until the gas is pressed\r\n"
+    "shift_kick=3    ; 0-5: the jolt on each upshift\r\n"
+    "left_gain=130   ; 50-200 %: the heavy (left) motor against the light one\r\n"
+    "rumble_v2=0     ; 1 = also the newer-firmware rumble flag (only if engine rumble is not felt)\r\n"
+    "engine_profile=auto ; auto = by the car; or normal, muscle, classic, sport, super, suv, diesel, bike, vtwin, electric, none\r\n"
+    "vise_data=auto  ; folder of VISE's .data files (with discord_rpc.json); auto = found next to larp.exe\r\n";
+
+// 0.8, used by the log thread only: engine_profile (Count = auto) and vise_data (empty = auto).
+tf::Profile profileSetting = tf::Profile::Count;
+wchar_t dataDirSetting[MAX_PATH]{};
 
 void loadSettings(bool announce) {
     if (!*iniPath) return;
@@ -422,6 +507,26 @@ void loadSettings(bool announce) {
     s.steerLowMph = static_cast<float>(get(L"steer_low_mph", 30, 0, 150));
     s.steerFullMph = static_cast<float>(get(L"steer_full_mph", 100, 10, 200));
     s.steerAntiDz = get(L"steer_anti_dz", 0, 0, 30);
+    s.engine = get(L"engine", 3, 0, 5);
+    s.engineIdle = get(L"engine_idle", 12, 0, 40);
+    s.shiftKick = get(L"shift_kick", 3, 0, 5);
+    s.leftGain = get(L"left_gain", 130, 50, 200);
+    s.rumbleV2 = get(L"rumble_v2", 0, 0, 1) != 0;
+    // 0.8: the text settings. The value stops at ';' (a comment on the same line); spaces around it go.
+    const auto text = [](const wchar_t* key, wchar_t* out, DWORD size) {
+        GetPrivateProfileStringW(L"TriggerFeel", key, L"auto", out, size, iniPath);
+        if (wchar_t* c = wcschr(out, L';')) *c = 0;
+        size_t n = wcslen(out);
+        while (n && (out[n - 1] == L' ' || out[n - 1] == L'\t')) out[--n] = 0;
+    };
+    wchar_t profileText[64]{}, dataText[MAX_PATH]{};
+    text(L"engine_profile", profileText, 64);
+    text(L"vise_data", dataText, MAX_PATH);
+    if (!_wcsicmp(dataText, L"auto")) dataText[0] = 0;
+    const tf::Profile newProfile = tf::profileFromName(narrow(profileText, true).c_str());
+    const bool textChanged = newProfile != profileSetting || wcscmp(dataText, dataDirSetting) != 0;
+    profileSetting = newProfile;
+    wcscpy_s(dataDirSetting, dataText);
     const int next = 1 - settingsIndex.load();
     const tf::Settings& now = settings();
     const bool changed = now.enabled != s.enabled || now.l2Max != s.l2Max || now.brakeBite != s.brakeBite ||
@@ -429,18 +534,73 @@ void loadSettings(bool announce) {
                          now.reverse != s.reverse || now.reverseFullMph != s.reverseFullMph ||
                          now.road != s.road || now.roadMinPull != s.roadMinPull || now.roadHz != s.roadHz || now.roadQuiet != s.roadQuiet ||
                          now.steer != s.steer || now.steerCurve != s.steerCurve || now.steerHigh != s.steerHigh ||
-                         now.steerLowMph != s.steerLowMph || now.steerFullMph != s.steerFullMph || now.steerAntiDz != s.steerAntiDz;
+                         now.steerLowMph != s.steerLowMph || now.steerFullMph != s.steerFullMph || now.steerAntiDz != s.steerAntiDz ||
+                         now.engine != s.engine || now.engineIdle != s.engineIdle || now.shiftKick != s.shiftKick ||
+                         now.leftGain != s.leftGain || now.rumbleV2 != s.rumbleV2 || textChanged;
     settingsSlots[next] = s;
     settingsIndex = next;
     if (announce || changed) {
-        char line[420];
-        std::snprintf(line, sizeof(line), "settings: enabled %d, l2_max %d, brake_bite %d, r2 %d..%d, %.0f..%.0f mph, reverse %d (full at %.0f mph), road %d (pull >= %d, %d Hz, quiet %d), steer %d (curve %.2f, %d%% at %.0f mph, from %.0f, anti-dz %d)",
+        char line[760];
+        std::snprintf(line, sizeof(line), "settings: enabled %d, l2_max %d, brake_bite %d, r2 %d..%d, %.0f..%.0f mph, reverse %d (full at %.0f mph), road %d (pull >= %d, %d Hz, quiet %d), steer %d (curve %.2f, %d%% at %.0f mph, from %.0f, anti-dz %d), engine %d (idle %d%%, kick %d, left %d%%, v2 %d, profile %s, vise_data %s)",
                       s.enabled, s.l2Max, s.brakeBite, s.r2Low, s.r2High, s.lowMph, s.fullMph, s.reverse, s.reverseFullMph,
                       s.road, s.roadMinPull, s.roadHz, s.roadQuiet,
-                      s.steer, s.steerCurve, s.steerHigh, s.steerFullMph, s.steerLowMph, s.steerAntiDz);
+                      s.steer, s.steerCurve, s.steerHigh, s.steerFullMph, s.steerLowMph, s.steerAntiDz,
+                      s.engine, s.engineIdle, s.shiftKick, s.leftGain, s.rumbleV2,
+                      profileSetting == tf::Profile::Count ? "auto" : tf::profileName(profileSetting),
+                      *dataDirSetting ? narrow(dataDirSetting).c_str() : "auto");
         log(line);
     }
 }
+
+// ---- 0.8: which car, from the files VISE writes ----
+// The .data folder: vise_data from the ini, else scripts\.data next to larp.exe, one folder up (larp.exe in
+// bin\), or bin\scripts\.data. Empty while none exists (VISE makes it on its first write).
+std::wstring viseDataDir() {
+    if (*dataDirSetting) return dataDirSetting;
+    wchar_t exe[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring dir(exe);
+    dir = dir.substr(0, dir.find_last_of(L"\\/"));
+    const std::wstring up = dir.substr(0, dir.find_last_of(L"\\/"));
+    for (const std::wstring& c : {dir + L"\\scripts\\.data", up + L"\\scripts\\.data", dir + L"\\bin\\scripts\\.data"}) {
+        const DWORD a = GetFileAttributesW(c.c_str());
+        if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY)) return c;
+    }
+    return L"";
+}
+
+// One file VISE writes. Read again only when its write time changes. A file last written before this game
+// started (60 s margin) is from an earlier session and is not used. The bridge writes only when the car
+// changes, so a file is not dropped for being old within the session.
+struct CarFile {
+    const wchar_t* name;
+    bool bridge;
+    ULONGLONG lastWrite = 0;
+    tf::VehicleInfo info;
+    bool fresh = false;
+    void poll(const std::wstring& dir, ULONGLONG sessionStart) {
+        WIN32_FILE_ATTRIBUTE_DATA a{};
+        const std::wstring path = dir + L"\\" + name;
+        if (dir.empty() || !GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &a)) { fresh = false; lastWrite = 0; return; }
+        const ULONGLONG t = (static_cast<ULONGLONG>(a.ftLastWriteTime.dwHighDateTime) << 32) | a.ftLastWriteTime.dwLowDateTime;
+        if (t == lastWrite) return;
+        if (t < sessionStart || a.nFileSizeHigh || a.nFileSizeLow > 4u * 1024 * 1024) { lastWrite = t; fresh = false; return; }
+        HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (f == INVALID_HANDLE_VALUE) return;                  // being replaced: next second
+        std::string text(a.nFileSizeLow, '\0');
+        DWORD n = 0;
+        const BOOL ok = text.empty() ? FALSE : ReadFile(f, &text[0], a.nFileSizeLow, &n, nullptr);
+        CloseHandle(f);
+        if (!ok) return;
+        text.resize(n);
+        const tf::VehicleInfo v = bridge ? tf::parseBridge(text) : tf::parseRpc(text);
+        if (!v.found) return;                                   // half written: next second
+        lastWrite = t;
+        info = v;
+        fresh = true;
+    }
+};
 
 bool isGame() noexcept {
     wchar_t path[MAX_PATH]{};
@@ -463,8 +623,11 @@ DWORD WINAPI run(void*) {
         swprintf_s(iniPath, L"%s\\TriggerFeel.ini", folder);
         MoveFileExW(logPath, previous, MOVEFILE_REPLACE_EXISTING);
     }
-    log("TriggerFeel 0.6. Game pid " + std::to_string(GetCurrentProcessId()));
+    log("TriggerFeel 0.8. Game pid " + std::to_string(GetCurrentProcessId()));
     loadSettings(true);
+    FILETIME startFt{};
+    GetSystemTimeAsFileTime(&startFt);
+    const ULONGLONG sessionStart = ((static_cast<ULONGLONG>(startFt.dwHighDateTime) << 32) | startFt.dwLowDateTime) - 600000000ull;
 
     // The pad side: larp_runtime.dll only.
     HMODULE runtime = nullptr;
@@ -479,7 +642,7 @@ DWORD WINAPI run(void*) {
     const bool w = patch(importSlot(runtime, "WriteFile", file), &hookWrite, realWrite);
     const bool g = patch(importSlot(runtime, "GetOverlappedResult", io), &hookResult, realResult);
     const bool gx = patch(importSlot(runtime, "GetOverlappedResultEx", io), &hookResultEx, realResultEx);
-    char line[480];
+    char line[640];
     std::snprintf(line, sizeof(line), "larp_runtime.dll hooked: ReadFile %d, WriteFile %d, GetOverlappedResult %d, GetOverlappedResultEx %d", r, w, g, gx);
     log(line);
 
@@ -490,9 +653,19 @@ DWORD WINAPI run(void*) {
     if (!game) log("game program not found: no speeds in this log");
     else log(reader.start() ? "game build recognised: speeds are read" : "game build NOT recognised: no speeds in this log");
 
-    ULONGLONG nextPlayerScan = 0, nextLine = 0, nextSettings = 0;
+    ULONGLONG nextPlayerScan = 0, nextLine = 0, nextSettings = 0, nextCarFiles = 0;
     tf::SpeedStep brakeStep, gasStep, reverseStep;
     tf::RoadSense roadSense;
+    tf::EngineSense engine;
+    uint32_t engineCar = 0;
+    tf::Rumble engineOut;
+    // 0.8: the kind of engine. The bridge (with the class) first, then Rich Presence's file (model only).
+    CarFile carFiles[2] = {{L"triggerfeel_bridge.json", true}, {L"discord_rpc.json", false}};
+    std::wstring loggedDir = L"?";
+    tf::Profile profile = tf::Profile::Normal;
+    tf::EngineTuning tuning = tf::tuningOf(profile);
+    engine.kickMs = tuning.kickMs;
+    std::string profileWhy = "nothing read yet";
     ULONGLONG lastSample = 0;
     int loggedRoad = 0;
     tf::Effect logged[2];
@@ -500,6 +673,38 @@ DWORD WINAPI run(void*) {
     std::string lastReason;
     for (;;) {
         const ULONGLONG now = GetTickCount64();
+        // 0.8, once a second: which car, from VISE's files, or the kind set in the ini.
+        if (now >= nextCarFiles) {
+            nextCarFiles = now + 1000;
+            const std::wstring dir = viseDataDir();
+            if (dir != loggedDir) {
+                loggedDir = dir;
+                log(dir.empty() ? "VISE data folder not found (vise_data in the ini): engine kind from the ini, else normal"
+                                : "VISE data folder: " + narrow(dir.c_str()));
+            }
+            for (CarFile& c : carFiles) c.poll(dir, sessionStart);
+            tf::Profile next = profile;
+            std::string why = profileWhy;
+            if (profileSetting != tf::Profile::Count) { next = profileSetting; why = "set in the ini"; }
+            else {
+                const CarFile* src = nullptr;
+                for (const CarFile& c : carFiles) if (c.fresh && c.info.inVehicle && (c.info.model || c.info.cls >= 0)) { src = &c; break; }
+                if (src) {
+                    next = tf::chooseProfile(src->info.model, src->info.cls);
+                    char b[200];
+                    std::snprintf(b, sizeof(b), "model 0x%016llX, class %d, from %s", static_cast<unsigned long long>(src->info.model),
+                                  src->info.cls, narrow(src->name).c_str());
+                    why = b;
+                }
+            }
+            if (next != profile || why != profileWhy) {
+                profile = next;
+                profileWhy = why;
+                tuning = tf::tuningOf(profile);
+                engine.kickMs = tuning.kickMs;
+                log(std::string("ENGINE kind ") + tuning.name + " (" + profileWhy + ")");
+            }
+        }
         if (reader.ready()) {
             const bool scan = now >= nextPlayerScan;
             if (scan) nextPlayerScan = now + 2000;
@@ -530,7 +735,29 @@ DWORD WINAPI run(void*) {
             if (!back) reverseMph = reverseStep.update(0);
             else if (brakePull < 40) reverseMph = reverseStep.update(-v.forward * 2.23694f);   // held while braking
             if (lastReason != v.reason) { lastReason = v.reason; log(std::string("vehicle: ") + v.reason); }
+            // Engine rumble: rpm estimated from the speed and the shifts seen in it (engine_feel.h), shaped by the
+            // car's kind of engine (0.8).
+            engineOut = tf::Rumble{};
+            if (driving) {
+                if (v.vehicleHandle != engineCar) {
+                    engine.resetCar();
+                    engineCar = v.vehicleHandle;
+                    log("ENGINE new car: shift speeds guessed until seen on full throttle");
+                }
+                const unsigned gas = back ? pullL2.load() : pullR2.load();
+                const int gearBefore = engine.gear();
+                if (engine.update(v.speed, back, gas, dt, now)) {
+                    std::snprintf(line, sizeof(line), "ENGINE shift %d->%d at %s (%s), gear %d shifts at %.0f mph%s",
+                                  gearBefore, engine.gear(), mph(v.speed).c_str(),
+                                  engine.lastShiftKind() == 1 ? "seen" : "estimated", gearBefore,
+                                  engine.shiftMph(gearBefore), engine.learned(gearBefore) ? " (learned)" : "");
+                    log(line);
+                }
+                engineOut = tf::engineRumble(engine.rpm(), gas, engine.kicking(now), engine.limiter(), now, settings(), tuning);
+            } else engine.pause();
         }
+        engineRumbleNow = reader.ready() ? (engineOut.right | (engineOut.left << 8)) : 0u;
+        if (HANDLE pad = padHandle.load(); pad && gameWriteSize.load() == 48 && realResult && realResultEx) refresh(pad, true);
         // Every change of the game's trigger effects, with the speed at that moment.
         Event batch[64];
         unsigned count = 0;
@@ -564,9 +791,10 @@ DWORD WINAPI run(void*) {
             nextLine = now + 1000;
             const float s = speedNow.load();
             if (s >= 0 || pullL2.load() || pullR2.load()) {
-                std::snprintf(line, sizeof(line), "     %s%s brake@%3.0f  pull L2 %3u R2 %3u  steer %3d->%3d   game R2: %s | L2: %s   (game writes %u, patched %u, own %u)",
+                std::snprintf(line, sizeof(line), "     %s%s brake@%3.0f  pull L2 %3u R2 %3u  steer %3d->%3d  engine %s g%d rpm %.2f rumble %3u/%3u   game R2: %s | L2: %s   (game writes %u, patched %u, own %u)",
                               mph(s).c_str(), reversing.load() ? " REV" : "    ", brakeMph.load(), pullL2.load(), pullR2.load(),
                               steerIn.load() - 128, steerOut.load() - 128,
+                              tuning.name, engine.gear(), engine.rpm(), engineOut.right, engineOut.left,
                               gameEffectKnown[0] ? tf::effectWords(current[0]).c_str() : "-",
                               gameEffectKnown[1] ? tf::effectWords(current[1]).c_str() : "-", writes.load(), patchedWrites.load(), ownWrites.load());
                 log(line);

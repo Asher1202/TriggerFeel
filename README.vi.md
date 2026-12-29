@@ -1,5 +1,45 @@
 # TriggerFeel
 
+<!-- triggerfeel-0.8-vi -->
+## Có gì mới ở 0.8: rung động cơ theo loại xe
+
+Rung động cơ trong thân tay cầm giờ đổi theo loại xe đang lái, không còn một kiểu rung cho mọi xe.
+
+| Loại | Cảm giác |
+|---|---|
+| `muscle` | nặng, idle giật kiểu V8, cú giật sang số mạnh |
+| `classic` | giống muscle, mềm hơn |
+| `sport` | idle nhẹ, gắt dần khi lên vòng tua cao, cú giật sang số nhanh |
+| `super` | idle nhẹ nhất, vòng tua cao, cú giật sang số ngắn |
+| `suv` | rung đầy, nặng hơn |
+| `diesel` | rung trầm mạnh, cú giật sang số dài, không có rung chạm giới hạn vòng tua |
+| `bike` / `vtwin` | mô tô rè / giật kiểu V-twin |
+| `electric` | không rung khi đứng yên, chỉ rung nhẹ khi tăng tốc |
+| `none` | không rung động cơ (thuyền, máy bay, xe đạp) |
+| `normal` | giống 0.7 |
+
+### Cách nhận diện xe
+TriggerFeel đọc file VISE ghi trong `scripts\.data\`:
+1. `triggerfeel_bridge.json`, từ `scripts\triggerfeel_bridge.luau` đi kèm (model và class xe). Copy file này vào thư mục `scripts` của VISE.
+2. Nếu không có, dùng `discord_rpc.json` của GTA VI Rich Presence (chỉ có model xe).
+
+Không có file nào thì dùng `normal`. Loại xe nhận được ghi trong log (`ENGINE kind ...`).
+
+### Cài đặt mới (`%LOCALAPPDATA%\TriggerFeel\TriggerFeel.ini`)
+```ini
+engine_profile=auto  ; auto = theo xe, hoặc ép một loại: normal, muscle, classic, sport, super, suv, diesel, bike, vtwin, electric, none
+vise_data=auto       ; thư mục .data của VISE; auto = tự tìm cạnh larp.exe
+```
+File INI của 0.7 vẫn dùng được; thiếu dòng nào thì hiểu là `auto`.
+
+### Giới hạn
+- Vòng tua vẫn được ước lượng từ tốc độ và lần sang số, chưa đọc trực tiếp từ game.
+- Class xe đang giả định theo cách đánh số của GTA V; danh sách model có 97 xe, xe khác dùng theo class.
+- Cảm giác từng loại xe là bản chỉnh đầu tiên.
+- Bridge Luau đang thử nghiệm.
+<!-- /triggerfeel-0.8-vi -->
+
+
 **Cò thích ứng theo tốc độ, rung theo mặt đường và tay lái nhạy theo tốc độ khi lái xe trong GTA VI trên Larp More Better (LMB). Làm và test với Flydigi Apex 5 qua ApexSenseBridge (chế độ DualSense).**
 
 🇬🇧 [English](README.md)

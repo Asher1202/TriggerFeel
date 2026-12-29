@@ -1,4 +1,4 @@
-// TriggerFeel 0.6: what the triggers should feel, from the game's own effect and the car's speed. Pure.
+// TriggerFeel 0.7: what the triggers should feel, from the game's own effect and the car's speed. Pure.
 //
 // What probe 0.2 showed LMB doing (USB DualSense):
 //   on foot / standing:        both released
@@ -70,6 +70,12 @@ struct Settings {
     int steerHigh = 85;         // % of the lock left at steer_full_mph (speed-sensitive steering); 100 = off
     float steerLowMph = 30, steerFullMph = 100;
     int steerAntiDz = 0;        // % pushed past the game's own deadzone; 0 = off
+    // 0.7: engine rumble (body motors), from an estimated rpm (engine_feel.h)
+    int engine = 3;             // 0-5: engine rumble strength; 0 = off (the game's own rumble only)
+    int engineIdle = 12;        // 0-40 %: hum at idle; 0 = nothing until the gas is pressed
+    int shiftKick = 3;          // 0-5: the jolt on the heavy motor when the car shifts up
+    int leftGain = 130;         // 50-200 %: the heavy (left) motor against the light one
+    bool rumbleV2 = false;      // 1: also set the newer-firmware rumble flag
 };
 
 // The speed in 5 mph steps that only moves on when the speed is 2 mph past the step: every new effect

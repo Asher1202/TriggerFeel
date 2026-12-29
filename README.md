@@ -1,5 +1,48 @@
 <img width="1112" height="720" alt="image" src="https://github.com/user-attachments/assets/00f775bc-9846-464d-9ca8-0f82ba54a3b7" /># TriggerFeel
 
+<!-- triggerfeel-0.8 -->
+## What's new in 0.8: engine rumble by vehicle type
+
+The engine rumble in the controller body now changes with the kind of car you drive, instead of one feel for every car.
+
+| Kind | Feel |
+|---|---|
+| `muscle` | heavy, loping V8 idle, hard shift kick |
+| `classic` | like muscle, a bit softer |
+| `sport` | lighter idle, sharper toward the redline, quick shift kick |
+| `super` | lightest idle, high-revving, short shift kick |
+| `suv` | fuller, heavier hum |
+| `diesel` | strong low rumble, long shift kick, no rev limiter stutter |
+| `bike` / `vtwin` | buzzy / loping motorcycle engine |
+| `electric` | no idle rumble, a light motor feel under load only |
+| `none` | no engine rumble (boats, aircraft, bicycles) |
+| `normal` | the 0.7 feel |
+
+### How the car is detected
+TriggerFeel reads files that VISE writes in `scripts\.data\`:
+1. `triggerfeel_bridge.json`, from the included `scripts\triggerfeel_bridge.luau` (vehicle model and class). Copy it into your VISE `scripts` folder.
+2. If that file is missing, `discord_rpc.json` from GTA VI Rich Presence (vehicle model only).
+
+If neither file is found, the `normal` feel is used. The detected kind is written to the log (`ENGINE kind ...`).
+
+### New settings (`%LOCALAPPDATA%\TriggerFeel\TriggerFeel.ini`)
+```ini
+engine_profile=auto  ; auto = by the car, or force one kind: normal, muscle, classic, sport, super, suv, diesel, bike, vtwin, electric, none
+vise_data=auto       ; folder with VISE's .data files; auto = found next to larp.exe
+```
+An INI from 0.7 keeps working; missing keys mean `auto`.
+
+### Build
+Run `build.cmd` (needs Visual Studio Build Tools, MSVC x64). It runs the offline tests first, then builds `out\TriggerFeel.dll`.
+
+### Known limits
+- RPM is still estimated from speed and gear changes, not read from the game.
+- Vehicle classes are assumed to follow GTA V numbering; the model list covers 97 cars, other cars fall back to their class.
+- The per-kind feel is a first tuning pass; feedback welcome.
+- The Luau bridge is experimental.
+<!-- /triggerfeel-0.8 -->
+
+
 **Speed-aware adaptive triggers, road rumble and speed-sensitive steering for GTA VI driving on Larp More Better (LMB). Built and tested with the Flydigi Apex 5 through ApexSenseBridge (DualSense mode).**
 
 🇻🇳 [Tiếng Việt](README.vi.md)
